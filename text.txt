@@ -1,0 +1,117 @@
+-- Create extensions
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Create accounts table
+CREATE TABLE IF NOT EXISTS accounts (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name VARCHAR(255) NOT NULL,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    balance DECIMAL(15, 2) NOT NULL DEFAULT 0.00,
+    currency VARCHAR(3) NOT NULL DEFAULT 'USD',
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    
+    CONSTRAINT balance_non_negative CHECK (balance >= 0),
+    CONSTRAINT valid_status CHECK (status IN ('ACTIVE', 'SUSPENDED', 'CLOSED'))
+);
+
+-- Create transactions table
+CREATE TABLE IF NOT EXISTS transactions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    account_id UUID NOT NULL,
+    amount DECIMAL(15, 2) NOT NULL,
+    type VARCHAR(20) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    idempotency_key VARCHAR(255) UNIQUE NOT NULL,
+    description TEXT,
+    metadata JSONB,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMP WITH TIME ZONE,
+    
+    CONSTRAINT fk_account FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE RESTRICT,
+    CONSTRAINT valid_amount CHECK (amount > 0),
+    CONSTRAINT valid_type CHECK (type IN ('PAYMENT', 'PROCESS_FEE', 'REFUND', 'TRANSFER')),
+    CONSTRAINT valid_status CHECK (status IN ('PENDING', 'COMPLETED', 'FAILED', 'REVERSED'))
+);
+
+-- Create audit logs table
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    transaction_id UUID,
+    account_id UUID NOT NULL,
+    action VARCHAR(50) NOT NULL,
+    old_balance DECIMAL(15, 2),
+    new_balance DECIMAL(15, 2),
+    amount DECIMAL(15, 2),
+    user_id UUID,
+    ip_address INET,
+    metadata JSONB,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    
+    CONSTRAINT fk_transaction FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE SET NULL,
+    CONSTRAINT fk_account FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE RESTRICT
+);
+
+-- Create idempotency cache table
+CREATE TABLE IF NOT EXISTS idempotency_cache (
+    idempotency_key VARCHAR(255) PRIMARY KEY,
+    response_data JSONB NOT NULL,
+    status_code INTEGER NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+-- Indexes for accounts table
+CREATE INDEX idx_accounts_email ON accounts(email);
+CREATE INDEX idx_accounts_status ON accounts(status);
+CREATE INDEX idx_accounts_created_at ON accounts(created_at DESC);
+
+-- Indexes for transactions table
+CREATE INDEX idx_transactions_account_id ON transactions(account_id);
+CREATE INDEX idx_transactions_type ON transactions(type);
+CREATE INDEX idx_transactions_status ON transactions(status);
+CREATE INDEX idx_transactions_created_at ON transactions(created_at DESC);
+CREATE INDEX idx_transactions_idempotency_key ON transactions(idempotency_key);
+CREATE INDEX idx_transactions_account_created ON transactions(account_id, created_at DESC);
+CREATE INDEX idx_transactions_account_status ON transactions(account_id, status);
+
+-- Indexes for audit logs
+CREATE INDEX idx_audit_logs_transaction_id ON audit_logs(transaction_id);
+CREATE INDEX idx_audit_logs_account_id ON audit_logs(account_id);
+CREATE INDEX idx_audit_logs_created_at ON audit_logs(created_at DESC);
+
+-- Indexes for idempotency cache
+CREATE INDEX idx_idempotency_expires_at ON idempotency_cache(expires_at);
+
+-- Function to update updated_at timestamp
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger for accounts table
+CREATE TRIGGER update_accounts_updated_at
+    BEFORE UPDATE ON accounts
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();
+
+-- Function to clean expired idempotency cache
+CREATE OR REPLACE FUNCTION clean_expired_idempotency_cache()
+RETURNS void AS $$
+BEGIN
+    DELETE FROM idempotency_cache WHERE expires_at < NOW();
+END;
+$$ LANGUAGE plpgsql;
+
+-- Insert sample accounts
+INSERT INTO accounts (id, name, email, balance, currency, status) VALUES
+    ('a0000000-0000-4000-8000-000000000001', 'John Doe', 'john.doe@example.com', 1000.00, 'USD', 'ACTIVE'),
+    ('a0000000-0000-4000-8000-000000000002', 'Jane Smith', 'jane.smith@example.com', 2500.50, 'USD', 'ACTIVE'),
+    ('a0000000-0000-4000-8000-000000000003', 'Bob Johnson', 'bob.johnson@example.com', 500.75, 'USD', 'ACTIVE'),
+    ('a0000000-0000-4000-8000-000000000004', 'Alice Williams', 'alice.williams@example.com', 10000.00, 'USD', 'ACTIVE'),
+    ('a0000000-0000-4000-8000-000000000005', 'Charlie Brown', 'charlie.brown@example.com', 150.25, 'USD', 'ACTIVE')
+ON CONFLICT (id) DO NOTHING;
